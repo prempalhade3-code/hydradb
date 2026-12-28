@@ -23,6 +23,7 @@
 //! publication control records) is only ever created or conditionally updated.
 //! Locking every write instead would serialize all of SlateDB's writes.
 
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -35,6 +36,32 @@ use slatedb::object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result,
 };
 use tokio::sync::Mutex;
+
+/// Checks that `LOCAL_PATH` is an existing directory.
+///
+/// `LocalFileSystem` reports a missing root without naming the setting, and
+/// accepts a file as the root, so every write fails later. The directory is not
+/// created here: a missing one can mean a volume that is not mounted, and
+/// creating it would write the graph to the wrong disk.
+pub(crate) fn check_local_path(root: &std::path::Path) -> Result<()> {
+    let path = root.display();
+    let problem = match std::fs::metadata(root) {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => std::io::Error::new(
+            ErrorKind::NotADirectory,
+            format!("LOCAL_PATH {path} is not a directory: point LOCAL_PATH at an existing directory"),
+        ),
+        Err(err) if err.kind() == ErrorKind::NotFound => std::io::Error::new(
+            ErrorKind::NotFound,
+            format!("LOCAL_PATH {path} does not exist: create it or point LOCAL_PATH at an existing directory"),
+        ),
+        Err(err) => std::io::Error::new(err.kind(), format!("cannot read LOCAL_PATH {path}: {err}")),
+    };
+    Err(Error::Generic {
+        store: "local",
+        source: Box::new(problem),
+    })
+}
 
 #[derive(Debug)]
 pub(crate) struct LocalConditionalStore {
@@ -251,6 +278,36 @@ mod tests {
         assert!(!pending.is_finished(), "the update ran while another process held the lock");
         drop(other_process);
         pending.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn local_path_accepts_an_existing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        super::check_local_path(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn a_missing_local_path_is_named_and_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("store");
+        let message = super::check_local_path(&missing).unwrap_err().to_string();
+        assert!(
+            message.contains(&format!("LOCAL_PATH {} does not exist", missing.display())),
+            "{message}"
+        );
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn a_local_path_that_is_a_file_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("store");
+        std::fs::write(&file, b"").unwrap();
+        let message = super::check_local_path(&file).unwrap_err().to_string();
+        assert!(
+            message.contains(&format!("LOCAL_PATH {} is not a directory", file.display())),
+            "{message}"
+        );
     }
 
     /// Without the directory lock, the update fails and leaves the object as it was.
